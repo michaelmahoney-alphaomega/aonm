@@ -1,0 +1,17 @@
+node:
+  id: den-node-001
+  zone: denver
+transport:
+  port: 8500
+  bootstrap_peers: [10.10.1.11, 10.10.1.12]
+  tls_required: true
+storage:
+  sqlite_path: ./node.sqlite3
+zone:
+  membership_manifest: ./membership.signed.json
+  election:
+    heartbeat_interval_ms: 1000
+    timeout_min_ms: 3000
+    timeout_max_ms: 5000
+    hung_attempt_timeout_ms: 10000
+    automatic_failback: false
