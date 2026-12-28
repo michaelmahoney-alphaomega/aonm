@@ -1,6 +1,8 @@
 # Network Monitor: Architecture and Decision Record
 
-**Status:** Incremental Python prototype. Election, durable queue, transport, and lease-fencing components have focused tests; the full monitoring service and production integrations are not complete.
+**Status:** Incremental Python prototype. Election, durable queue, transport, lease-fencing,
+and initial registration workflows have focused tests; production CA integration and the full
+monitoring service are not complete.
 
 ## Architecture
 One identical single-process, multithreaded Python artifact per node. Configuration determines polling scope and capabilities. Each isolated zone has an elected controller. No cross-zone failover or coordination.
@@ -19,6 +21,7 @@ Every node buffers locally. A recovered former controller rejoins as a member an
 - Hung elections cancel the local attempt, back off randomly and retry at a higher term. Never clear durable term/vote or bypass quorum.
 - No automatic failback. A recovered controller becomes a member.
 - Only the current zone controller forwards to PostgreSQL.
+- New nodes enroll by outbound HTTPS using an operator-issued, short-lived, single-use token.
 - Polling and alert delivery are plugin-based (ICMP, TCP, SNMP, HTTP; MQTT, SNMP traps, SMS, etc.).
 
 ## Safety invariants
@@ -27,6 +30,39 @@ Every node buffers locally. A recovered former controller rejoins as a member an
 - A reset cannot elect a controller when quorum is unavailable. Fence stale controllers at the authoritative sink.
 - Commit inbound records durably before ACK; deduplicate retries.
 - Serialize SQLite writes through a storage worker or carefully managed connections and transactions.
+
+## Node registration
+The registrar runs centrally; nodes do not open inbound ports. An operator approves a
+`MemberInfo` (address, port, voting and controller permissions) and calls
+`RegistrationManager.create_enrollment_token` from an administrative process. There is no
+unauthenticated or network-exposed token-creation endpoint. The raw, high-entropy token is returned once;
+only its SHA-256 hash and approved membership data are persisted in the registrar SQLite file.
+Tokens expire after ten minutes by default.
+
+The node generates its keypair locally and sends only a CSR and token to the registrar's
+`POST /v1/enroll` endpoint over HTTPS. `request_enrollment` validates the registrar's TLS
+certificate using the configured CA file. The issuer adapter must validate the CSR signature
+and issue a certificate for the operator-approved node identity and usages; the registrar
+never receives or stores the node's private key. The registrar signs the canonical membership
+manifest and stores its version, certificate serial, and public certificate. The node must
+verify the manifest with a deployment-pinned `ManifestVerifier` before calling
+`install_membership_result`; certificate and private-key installation belongs in the
+deployment's secure OS key store.
+
+The `CertificateIssuer`, `ManifestSigner`, and `ManifestVerifier` are explicit integration
+interfaces. The project does not ship a CA or manifest-signing key implementation. Protect the
+registrar SQLite file and signer key as sensitive control-plane assets. A repeated request with
+the same token and CSR returns the original result, so a dropped HTTPS response is recoverable;
+using the token with a different CSR is rejected. If issuance fails after token consumption,
+wait for expiry and issue a replacement token. Certificate renewal and revocation workflows
+remain future work.
+
+The central host is started with `RegistrationHTTPSService(host, port, manager, ...)`; nodes
+use `request_enrollment(...)` as an outbound client and never listen for registration traffic.
+After wiring a deployment's issuer and signer, an operator can initialize the registrar store,
+create a token for the approved `MemberInfo`, and give that token to the node through a secure
+out-of-band channel. Keep the registrar's HTTPS server certificate distinct from node
+certificates and configure the listener behind the deployment's normal firewall controls.
 
 ## Leadership fencing
 `PostgresLeadershipAuthority` stores one lease row per zone in the authoritative PostgreSQL database. Acquisition locks that row, uses PostgreSQL time for expiry, and increments a persistent fencing generation. Renewal and release require an exact node/term/token match; expired leases cannot be revived. PostgreSQL errors fail closed: an acquiring candidate is not promoted, and a controller steps down when renewal fails.
@@ -96,11 +132,11 @@ The client certificate identity must map to the role named in that connection's 
 do not share a role or private key among nodes.
 
 ## Open decisions
-Voter-set reconfiguration protocol, reachability scoring, buffer limits, PostgreSQL failover policy, enrollment key management.
+Voter-set reconfiguration protocol, reachability scoring, buffer limits, PostgreSQL failover policy, CA/manifest signer key custody, certificate renewal and revocation.
 
 ## Build sequence
 1. Complete service wiring and run an end-to-end multi-node lifecycle test with PostgreSQL.
 2. Plan database failover behavior and operational certificate rotation.
-3. Add pollers, alerts and registration.
+3. Add certificate renewal/revocation, pollers and alerts.
 
 Run `python -m network_monitor` for a scaffold status message. No monitoring services start yet.

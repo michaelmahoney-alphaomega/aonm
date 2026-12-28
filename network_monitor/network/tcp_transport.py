@@ -2,7 +2,8 @@
 
 Normal zone peers must have a certificate signed by the configured CA with a DNS
 subjectAltName exactly equal to their registered node ID. The CA is a zone trust
-anchor, not an enrollment authority. Enrollment is intentionally not implemented.
+anchor, not an enrollment authority. Enrollment is handled separately by the
+central registration service.
 """
 from __future__ import annotations
 import logging
@@ -68,18 +69,23 @@ class TCPTransportManager(TransportManager):
 
     def _identity_from_cert(self, sock: ssl.SSLSocket) -> str:
         cert = sock.getpeercert()
-        # this line is kinda fucked.
-        names = [value for kind, value in cert.get('subject', ((None,None),None))[0] if kind == 'commonName']
-        # names = [value for kind, value in cert.get('subjectAltName', ()) if kind == 'DNS']
-        # Exact node ID only, no wildcard or ambiguous multi-identity certificate.
-        if len(names) != 1 :
-            raise ssl.SSLError(f'Peer certificate identity not authorized: None or multiple names received - {names}. Nodes only accept single entry node ID')
+        names = [
+            value
+            for kind, value in cert.get("subjectAltName", ())
+            if kind == "DNS"
+        ]
+        if len(names) != 1:
+            raise ssl.SSLError(
+                f"Peer certificate must contain exactly one DNS identity; got {names}"
+            )
 
         if names[0] not in self.members:
-            raise ssl.SSLError(f'Peer certificate identity not authorized. name {names[0]} not a valid member of {self.members}')
+            raise ssl.SSLError(
+                f"Peer certificate identity {names[0]} is not an authorized member"
+            )
 
         if names[0] == self.identity.node_id:
-            raise ssl.SSLError(f'Peer certificate identity not authorized. Attemped connection from node impersonating this node: {self.identity.node_id}')
+            raise ssl.SSLError("Peer certificate claims this node's own identity")
 
         return names[0]
 

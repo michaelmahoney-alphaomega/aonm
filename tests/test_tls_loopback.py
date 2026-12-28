@@ -2,6 +2,7 @@ import os
 import shutil
 import socket
 import subprocess
+import ssl
 import tempfile
 import threading
 import unittest
@@ -18,8 +19,9 @@ class TLSLoopback(unittest.TestCase):
         run('req','-x509','-newkey','rsa:2048','-nodes','-keyout','ca.key','-out','ca.pem','-addext','keyUsage = digitalSignature,keyCertSign', '-days','1','-subj','/CN=Zone Test CA')
         for n in ('node-a','node-b'):
             run('req','-newkey','rsa:2048','-nodes','-keyout',f'{n}.key','-out',f'{n}.csr','-addext', f'subjectAltName=DNS:{n}', '-subj',f'/CN={n}')
-            # (self.dir/f'{n}.cnf').write_text(f'[extensions]\nsubjectAltName=DNS:{n}\nKeyUsage=serverAuth,clientAuth\n')
-            run('x509','-req','-in',f'{n}.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',f'{n}.pem','-days','1')
+            ext=self.dir/f'{n}.cnf'
+            ext.write_text(f'[extensions]\nsubjectAltName=DNS:{n}\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n')
+            run('x509','-req','-in',f'{n}.csr','-CA','ca.pem','-CAkey','ca.key','-CAcreateserial','-out',f'{n}.pem','-days','1','-extfile',str(ext),'-extensions','extensions')
         ports=[]
         for _ in range(2):
             with socket.socket() as s:
@@ -39,3 +41,11 @@ class TLSLoopback(unittest.TestCase):
         self.a.send('node-b',msg)
         self.assertTrue(event.wait(3),'TLS message not received')
         self.assertEqual(received,[msg])
+
+    def test_peer_identity_requires_registered_dns_san(self):
+        class FakeSocket:
+            def getpeercert(self):
+                return {"subject": ((("commonName", "node-b"),),)}
+
+        with self.assertRaises(ssl.SSLError):
+            self.a._identity_from_cert(FakeSocket())
