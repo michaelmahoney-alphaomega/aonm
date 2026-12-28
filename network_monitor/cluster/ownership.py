@@ -44,15 +44,24 @@ class PostgresLeadershipAuthority:
     part of deployment/migration setup before starting ZoneManagers.
     """
 
-    def __init__(self, connection_factory: ConnectionFactory, *, lease_seconds: float = 6.0):
+    def __init__(
+        self,
+        connection_factory: ConnectionFactory,
+        *,
+        lease_seconds: float = 6.0,
+        sink_connection_factory: ConnectionFactory | None = None,
+    ):
         if isinstance(lease_seconds, bool) or not isfinite(lease_seconds) or lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         self._connection_factory = connection_factory
+        self._sink_connection_factory = sink_connection_factory or connection_factory
         self.lease_seconds = lease_seconds
 
     @contextmanager
-    def _transaction(self) -> Iterator[Cursor]:
-        connection = self._connection_factory()
+    def _transaction(
+        self, connection_factory: ConnectionFactory | None = None
+    ) -> Iterator[Cursor]:
+        connection = (connection_factory or self._connection_factory)()
         cursor: Cursor | None = None
         try:
             cursor = connection.cursor()
@@ -69,7 +78,7 @@ class PostgresLeadershipAuthority:
                 connection.close()
 
     def ensure_schema(self) -> None:
-        """Create the lease table idempotently; typically run during deployment."""
+        """Create the lease table; use the deployment migration for full setup."""
         with self._transaction() as cursor:
             cursor.execute(
                 """
@@ -220,23 +229,15 @@ class PostgresLeadershipAuthority:
         parts = self._token_parts(token)
         if parts is None:
             raise LeaseLostError("Invalid fencing token")
-        fencing_number, nonce = parts
-        with self._transaction() as cursor:
+        with self._transaction(self._sink_connection_factory) as cursor:
             cursor.execute(
                 """
-                SELECT 1
-                FROM network_monitor_zone_leases
-                WHERE zone_id = %s
-                  AND node_id = %s
-                  AND term = %s
-                  AND fencing_number = %s
-                  AND nonce = %s
-                  AND lease_expires_at > clock_timestamp()
-                FOR SHARE
+                SELECT public.network_monitor_check_fence(%s, %s, %s, %s)
                 """,
-                (zone_id, node_id, term, fencing_number, nonce),
+                (zone_id, node_id, term, token),
             )
-            if cursor.fetchone() is None:
+            row = cursor.fetchone()
+            if row is None or row[0] is not True:
                 raise LeaseLostError("Leadership lease is no longer current")
             yield cursor
 

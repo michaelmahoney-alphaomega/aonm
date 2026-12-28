@@ -96,15 +96,35 @@ class PostgresAuthorityTests(unittest.TestCase):
         self.assertEqual(connection.commits, 0)
 
     def test_fenced_transaction_holds_lease_row_lock_for_sink_write(self):
-        authority, cursor, connection = self.authority([(1,)])
+        authority, cursor, connection = self.authority([(True,)])
         nonce = uuid.uuid4()
         token = f"3:{nonce}"
         with authority.fenced_transaction("zone-a", "node-1", 9, token) as sink_cursor:
             self.assertIs(sink_cursor, cursor)
             sink_cursor.execute("INSERT INTO monitored_data VALUES (%s)", (42,))
-        self.assertIn("FOR SHARE", cursor.executed[0][0])
-        self.assertEqual(cursor.executed[0][1], ("zone-a", "node-1", 9, 3, nonce))
+        self.assertIn("network_monitor_check_fence", cursor.executed[0][0])
+        self.assertEqual(cursor.executed[0][1], ("zone-a", "node-1", 9, token))
         self.assertEqual(connection.commits, 1)
+
+    def test_fenced_transaction_uses_separate_sink_credentials(self):
+        authority_cursor = FakeCursor()
+        authority_connection = FakeConnection(authority_cursor)
+        sink_cursor = FakeCursor([(True,)])
+        sink_connection = FakeConnection(sink_cursor)
+        authority = PostgresLeadershipAuthority(
+            lambda: authority_connection,
+            sink_connection_factory=lambda: sink_connection,
+        )
+
+        with authority.fenced_transaction(
+            "zone-a", "node-1", 9, f"3:{uuid.uuid4()}"
+        ) as cursor:
+            cursor.execute("INSERT INTO monitored_data VALUES (%s)", (42,))
+
+        self.assertIs(cursor, sink_cursor)
+        self.assertEqual(authority_connection.commits, 0)
+        self.assertEqual(sink_connection.commits, 1)
+        self.assertIn("network_monitor_check_fence", sink_cursor.executed[0][0])
 
     def test_fenced_transaction_rejects_lost_lease_and_rolls_back(self):
         authority, cursor, connection = self.authority([None])
