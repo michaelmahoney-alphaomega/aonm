@@ -33,6 +33,9 @@ Every node buffers locally. A recovered former controller rejoins as a member an
 - `cluster`: ZoneManager election state machine, registration and ownership placeholders.
 - `network`: TransportManager, framing and simulated transport placeholders.
 - `storage`: LocalStore, QueueManager and PostgreSQL forwarder contracts.
+- PostgreSQL forwarding: controller-only `DatabaseForwarder` drains durable SQLite inbox records
+  and removes them only after the PostgreSQL transaction commits. Install the optional
+  dependency with `pip install -e ".[postgres]"`.
 - `polling`: Poller interface and scheduler placeholder.
 - `aggregation`, `alerts`: processing and notification placeholders.
 

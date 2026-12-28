@@ -7,6 +7,11 @@ transport:
   tls_required: true
 storage:
   sqlite_path: ./node.sqlite3
+  postgres:
+    dsn: postgresql://monitor:password@postgres.example:5432/network_monitor
+    table: network_metrics
+    forward_interval_seconds: 0.5
+    batch_size: 100
 zone:
   membership_manifest: ./membership.signed.json
   election:
