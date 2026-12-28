@@ -72,6 +72,19 @@ class Tests(unittest.TestCase):
         m.handle_vote_response(self.msg('b',MessageType.VOTE_RESPONSE,
              {'term':1,'candidate_id':'a','granted':True}))
         self.assertNotEqual(m.role,ZoneRole.CONTROLLER)
+    def test_authority_renewal_error_steps_down_and_surfaces(self):
+        self.manager.start_election()
+        self.manager.handle_vote_response(self.msg('b',MessageType.VOTE_RESPONSE,
+            {'term':1,'candidate_id':'a','granted':True}))
+        self.assertEqual(self.manager.role,ZoneRole.CONTROLLER)
+
+        def unavailable(*args):
+            raise ConnectionError('authority unavailable')
+        self.auth.renew = unavailable
+        with self.assertRaisesRegex(ConnectionError, 'authority unavailable'):
+            self.manager.tick()
+        self.assertEqual(self.manager.role,ZoneRole.MEMBER)
+        self.assertIsNone(self.manager.controller)
     def test_unauthorized_announcement_rejected(self):
         self.manager.handle_controller_announcement(self.msg('b',MessageType.CONTROLLER_ANNOUNCEMENT,
             {'term':2,'controller_id':'b','fencing_token':'fake'}))

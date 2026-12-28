@@ -153,12 +153,16 @@ class ZoneManager(ManagedService):
         return self._running and message.source_node in self._members and message.payload.get('zone_id') == self.identity.zone_id
 
     def _relinquish(self) -> None:
-        if self.role == ZoneRole.CONTROLLER and self.controller:
-            try: self.authority.release(self.identity.zone_id,self.identity.node_id,
-                                        self.controller.term,self.controller.fencing_token)
-            finally: self.controller=None
-        else: self.controller=None
+        controller = self.controller
+        was_controller = self.role == ZoneRole.CONTROLLER
+        self.controller = None
         self._pending_promotion=False
+        if was_controller:
+            # Stop local controller-only work before attempting the remote release.
+            self._set_role(ZoneRole.MEMBER)
+            if controller:
+                self.authority.release(self.identity.zone_id, self.identity.node_id,
+                                       controller.term, controller.fencing_token)
 
     def _advance_term(self, term: int) -> None:
         if term <= self.election.term: return
@@ -228,7 +232,11 @@ class ZoneManager(ManagedService):
     def _check_majority(self) -> None:
         if self.election.state!=ElectionState.ELECTING or len(self.election.votes_received)<self._quorum: return
         # A majority is necessary but not sufficient: fencing authority must approve.
-        token=self.authority.acquire(self.identity.zone_id,self.identity.node_id,self.election.term)
+        try:
+            token=self.authority.acquire(self.identity.zone_id,self.identity.node_id,self.election.term)
+        except Exception:
+            self.handle_election_timeout()
+            raise
         if token:
             self.controller=ControllerInfo(self.identity.node_id,self.election.term,token)
             self.election.state=ElectionState.IDLE
@@ -291,13 +299,15 @@ class ZoneManager(ManagedService):
     def step_down(self,new_term:int) -> None:
         with self._lock:
             if new_term<self.election.term: raise ValueError('Cannot step down to older term')
-            self._relinquish()
-            self._set_role(ZoneRole.MEMBER)
-            if new_term>self.election.term: self._advance_term(new_term)
-            else:
-                self.election.state=ElectionState.DISCOVERING
-                self._persist()
-            self._reset_timeout(self.clock())
+            try:
+                self._relinquish()
+            finally:
+                self._set_role(ZoneRole.MEMBER)
+                if new_term>self.election.term: self._advance_term(new_term)
+                else:
+                    self.election.state=ElectionState.DISCOVERING
+                    self._persist()
+                self._reset_timeout(self.clock())
 
     def become_controller(self) -> None:
         """Explicit promotion is intentionally forbidden; use majority plus authority."""
@@ -309,8 +319,13 @@ class ZoneManager(ManagedService):
             if not self._running: return
             now=self.clock()
             if self.role==ZoneRole.CONTROLLER and self.controller:
-                if not self.authority.renew(self.identity.zone_id,self.identity.node_id,
-                                            self.controller.term,self.controller.fencing_token):
+                try:
+                    renewed = self.authority.renew(self.identity.zone_id, self.identity.node_id,
+                                                   self.controller.term, self.controller.fencing_token)
+                except Exception:
+                    self.step_down(self.election.term)
+                    raise
+                if not renewed:
                     self.step_down(self.election.term)
                     return
                 if now-self._last_heartbeat>=self.settings.heartbeat_interval:
