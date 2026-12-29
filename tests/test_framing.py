@@ -12,6 +12,14 @@ class FramingTests(unittest.TestCase):
             for byte in data: a.sendall(bytes([byte]))
             self.assertEqual(read_message(b),msg)
         finally: a.close();b.close()
+    def test_roundtrip_zone_lease_response_type(self):
+        a,b=socket.socketpair()
+        try:
+            msg=Message('lease',MessageType.HEARTBEAT_RESPONSE,'voter','leader',
+                        {'zone_id':'z','granted':True},4)
+            a.sendall(encode_message(msg))
+            self.assertEqual(read_message(b),msg)
+        finally:a.close();b.close()
     def test_oversize_rejected(self):
         a,b=socket.socketpair()
         try:

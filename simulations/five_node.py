@@ -1,10 +1,10 @@
-"""Five-node deterministic ZoneManager election simulation.
+"""Five-node deterministic voter-quorum ZoneManager simulation.
 
 Run from the network-monitor project root:
     python -m simulations.five_node
 
-Requires v0.2 LocalStore, v0.3 ZoneManager and v0.4 MockTransportManager.
-Simulation authority is deliberately NOT a production distributed lock service.
+Requires LocalStore, ZoneManager and MockTransportManager. The simulation tests
+the voter-quorum protocol but is not a production consensus implementation.
 """
 from __future__ import annotations
 import json
@@ -25,60 +25,6 @@ class FakeClock:
         if seconds<0: raise ValueError('Cannot reverse simulation time')
         self.now+=seconds
 
-class SimulatedLeaseAuthority:
-    """Single shared in-memory authority with quorum-aware lease renewal.
-
-    This is an oracle for deterministic tests, not a consensus implementation.
-    It can inspect all simulated nodes and their connectivity.
-    """
-    def __init__(self,clock:FakeClock,network:MockNetwork,voters:set[str],ttl:float=3.0):
-        self.clock,self.network,self.voters,self.ttl=clock,network,voters,ttl
-        self.quorum=len(voters)//2+1
-        self.owner:str|None=None
-        self.term=0
-        self.expires_at=0.0
-        self.sequence=0
-        self.token:str|None=None
-
-    def _reachable_voters(self,node_id:str)->int:
-        node=self.network.nodes.get(node_id)
-        if node is None or not node.is_healthy(): return 0
-        count=0
-        for voter in self.voters:
-            peer=self.network.nodes.get(voter)
-            if peer is None or not peer.is_healthy(): continue
-            if voter==node_id or ((node_id,voter) not in self.network._blocked
-                and (voter,node_id) not in self.network._blocked):
-                count+=1
-        return count
-
-    def _expired(self)->bool: return self.clock.now>=self.expires_at
-
-    def acquire(self,zone_id:str,node_id:str,term:int)->str|None:
-        if self._reachable_voters(node_id)<self.quorum: return None
-        if self.owner is not None and not self._expired(): return None
-        if term<self.term: return None
-        self.sequence+=1
-        self.owner,self.term=node_id,term
-        self.token=f'sim-{self.sequence}-{node_id}-{term}'
-        self.expires_at=self.clock.now+self.ttl
-        return self.token
-
-    def renew(self,zone_id:str,node_id:str,term:int,token:str)->bool:
-        if not self.verify(node_id,term,token): return False
-        if self._reachable_voters(node_id)<self.quorum: return False
-        self.expires_at=self.clock.now+self.ttl
-        return True
-
-    def release(self,zone_id:str,node_id:str,term:int,token:str)->None:
-        if self.owner==node_id and self.term==term and self.token==token:
-            self.owner,self.token=None,None
-            self.expires_at=0.0
-
-    def verify(self,node_id:str,term:int,token:str)->bool:
-        return (self.owner==node_id and self.term==term and self.token==token
-                and not self._expired())
-
 @dataclass
 class SimNode:
     node_id:str
@@ -97,13 +43,13 @@ class FiveNodeSimulator:
             MemberInfo('C','127.0.0.1',8503,True,False,0),
             MemberInfo('D','127.0.0.1',8504,False,False,0),
             MemberInfo('E','127.0.0.1',8505,False,False,0)))
-        self.authority=SimulatedLeaseAuthority(self.clock,self.network,{'A','B','C'})
         self.nodes:dict[str,SimNode]={}
         self.events:list[dict]=[]
         self.settings=ElectionSettings(heartbeat_interval=0.5,
             election_timeout_min=2.0,election_timeout_max=3.0,
             attempt_timeout=2.0,retry_backoff_min=0.5,
-            retry_backoff_max=1.0,degraded_after_attempts=3)
+            retry_backoff_max=1.0,degraded_after_attempts=3,
+            leader_lease_duration=1.5,clock_skew_margin=0.2)
         for member in self.membership.members: self._create(member.node_id)
         for node in self.nodes.values(): node.manager.start()
         self.network.drain()
@@ -118,9 +64,8 @@ class FiveNodeSimulator:
         def jitter(low:float,high:float)->float:
             return low if node_id=='A' else high
         manager=ZoneManager(identity,self.membership,transport,store,
-            settings=self.settings,authority=self.authority,
-            clock=self.clock.monotonic,random_uniform=jitter,
-            verify_controller=self.authority.verify,
+            settings=self.settings,clock=self.clock.monotonic,
+            wall_clock=self.clock.monotonic,random_uniform=jitter,
             on_role_changed=lambda old,new,n=node_id:self.events.append(
                 {'time':round(self.clock.now,2),'node':n,'from':old.name,'to':new.name}))
         self.nodes[node_id]=SimNode(node_id,store,transport,manager)
@@ -130,6 +75,9 @@ class FiveNodeSimulator:
         # Deterministic ordering, one simulated scheduler cycle per step.
         for node_id in sorted(self.nodes): self.nodes[node_id].manager.tick()
         self.network.drain()
+        controllers = self.active_controllers()
+        if len(controllers) > 1:
+            raise AssertionError(f'Multiple zone controllers active: {controllers}')
 
     def run_for(self,seconds:float,step:float=0.1)->None:
         count=int(round(seconds/step))
@@ -141,7 +89,6 @@ class FiveNodeSimulator:
     def snapshot(self,label:str)->dict:
         data={'scenario':label,'time':round(self.clock.now,2),
               'controllers':self.active_controllers(),
-              'authority_owner':self.authority.owner if not self.authority._expired() else None,
               'nodes':{n:{'role':s.manager.role.name,'term':s.manager.election.term,
                           'election':s.manager.election.state.name,
                           'failed_attempts':s.manager.election.failed_attempts}

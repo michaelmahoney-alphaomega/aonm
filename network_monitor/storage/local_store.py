@@ -51,6 +51,9 @@ class LocalStore:
                     CREATE TABLE IF NOT EXISTS election (
                         id INTEGER PRIMARY KEY CHECK(id=1), term INTEGER NOT NULL,
                         voted_for TEXT, state TEXT NOT NULL, failed_attempts INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS zone_lease (
+                        id INTEGER PRIMARY KEY CHECK(id=1), term INTEGER NOT NULL,
+                        holder TEXT NOT NULL, expires_at REAL NOT NULL);
                     CREATE TABLE IF NOT EXISTS membership (
                         id INTEGER PRIMARY KEY CHECK(id=1), zone_id TEXT NOT NULL,
                         version INTEGER NOT NULL, manifest_json TEXT NOT NULL);
@@ -140,6 +143,51 @@ class LocalStore:
                 db.execute('COMMIT')
             except BaseException:
                 db.execute('ROLLBACK')
+                raise
+
+    def load_zone_lease(self) -> tuple[int, str, float] | None:
+        with self._lock:
+            row = self._db().execute(
+                'SELECT term,holder,expires_at FROM zone_lease WHERE id=1'
+            ).fetchone()
+            return None if row is None else (int(row[0]), str(row[1]), float(row[2]))
+
+    def grant_zone_lease(self, term: int, holder: str, now: float, expires_at: float) -> bool:
+        """Durably grant/renew this voter's zone leadership lease."""
+        if term < 1 or not holder or expires_at <= now:
+            raise ValueError('Invalid zone lease grant')
+        with self._lock:
+            db=self._db()
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                election=db.execute(
+                    'SELECT term,voted_for FROM election WHERE id=1'
+                ).fetchone()
+                if election is None or election[0] != term or election[1] != holder:
+                    db.execute('ROLLBACK')
+                    return False
+                current=db.execute(
+                    'SELECT term,holder,expires_at FROM zone_lease WHERE id=1'
+                ).fetchone()
+                if current is not None:
+                    old_term,old_holder,old_expiry=int(current[0]),str(current[1]),float(current[2])
+                    if old_expiry > now and (old_term != term or old_holder != holder):
+                        db.execute('ROLLBACK')
+                        return False
+                    if term < old_term:
+                        db.execute('ROLLBACK')
+                        return False
+                db.execute(
+                    'INSERT INTO zone_lease(id,term,holder,expires_at) VALUES (1,?,?,?) '
+                    'ON CONFLICT(id) DO UPDATE SET term=excluded.term, '
+                    'holder=excluded.holder, expires_at=excluded.expires_at',
+                    (term,holder,expires_at),
+                )
+                db.execute('COMMIT')
+                return True
+            except BaseException:
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
                 raise
 
     def load_membership(self) -> ZoneMembership:

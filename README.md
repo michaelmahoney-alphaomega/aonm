@@ -28,31 +28,31 @@ Every node buffers locally. A recovered former controller rejoins as a member an
 - Commit inbound records durably before ACK; deduplicate retries.
 - Serialize SQLite writes through a storage worker or carefully managed connections and transactions.
 
-## Leadership fencing
-`PostgresLeadershipAuthority` stores one lease row per zone in the authoritative PostgreSQL database. Acquisition locks that row, uses PostgreSQL time for expiry, and increments a persistent fencing generation. Renewal and release require an exact node/term/token match; expired leases cannot be revived. PostgreSQL errors fail closed: an acquiring candidate is not promoted, and a controller steps down when renewal fails.
+## Leadership authority
+Zone leadership and database forwarding have independent authorities:
 
-All nodes in a zone must use the same strongly consistent PostgreSQL primary. Apply
-`migrations/001_postgres_fencing.sql` once with a deployment administrator, then pass the
-authority to each `ZoneManager`. For `ZoneManager.verify_controller`, bind the zone explicitly,
-for example `verify_controller=lambda node, term, token: authority.verify(zone_id, node, term, token)`.
-Keep credentials and TLS settings inside `PostgresConnectionFactory`.
+- **Zone controller:** A majority of configured voters elects the candidate and then grants it short, renewable leases. Voters persist their vote and lease in each node's SQLite store. A controller remains active only while it can renew a quorum; it steps down when its lease expires. These voter exchanges do not contact PostgreSQL, so zone-local monitoring, alerts, and durable inbox buffering can continue during a database outage.
+- **Database forwarding:** `PostgresLeadershipAuthority` independently grants a database lease when a zone controller has records to forward. It increments a persistent fencing generation and uses PostgreSQL time and row locks. The `DatabaseForwarder` renews this lease and sends writes through `authority.fenced_transaction`; if PostgreSQL is unavailable or rejects the lease, it leaves inbox records queued and retries later.
 
-Controller-only writes to that PostgreSQL instance must use `authority.fenced_transaction(zone_id, node_id, term, token)` and perform the write using the yielded cursor in the same transaction. The row lock prevents a new lease from being granted until an already-authorized sink transaction finishes. `verify()` is only a point-in-time check and is not sufficient by itself to fence a write. Keep fenced transactions short and configure PostgreSQL transaction timeouts; a long-running transaction can delay takeover. This authority does not make PostgreSQL failover safe if the database promotes a replica that has lost acknowledged lease updates.
+Voter leases use wall-clock expirations persisted on each voter. Configure synchronized clocks and set `clock_skew_margin` above the maximum expected clock offset between voters; abrupt or unbounded clock changes invalidate the lease-safety assumption. Keep `leader_lease_duration` longer than `heartbeat_interval`, and call `ZoneManager.tick()` regularly. This is a prototype quorum lease protocol, not a substitute for a reviewed consensus implementation in production.
 
-The default `DenyPromotion` remains enabled unless a caller explicitly configures an authority.
-`DatabaseForwarder` now requires the local `ControllerInfo` and runs all sink writes through
-`authority.fenced_transaction`; it retains inbox records if the database rejects a stale token
-or a transaction fails. Give it the same authority instance used by `ZoneManager`, configured
-with separate authenticated connection factories:
+All forwarding-capable nodes in a zone must use the same strongly consistent PostgreSQL primary. Apply `migrations/001_postgres_fencing.sql` once with a deployment administrator. Keep credentials and TLS settings inside `PostgresConnectionFactory`.
+
+Controller-only writes to PostgreSQL use `authority.fenced_transaction(zone_id, node_id, term, token)` and perform the write using the yielded cursor in the same transaction. The row lock prevents a new database lease from being granted until an already-authorized sink transaction finishes. Keep fenced transactions short and configure PostgreSQL transaction timeouts; a long-running transaction can delay takeover. This authority does not make PostgreSQL failover safe if the database promotes a replica that has lost acknowledged lease updates.
+
+`DatabaseForwarder` independently acquires and renews the PostgreSQL lease and runs all sink
+writes through `authority.fenced_transaction`; it retains inbox records if the database rejects
+a stale token or a transaction fails. Configure its authority with separate authenticated
+connection factories:
 
 ```python
 authority_db = PostgresConnectionFactory(authority_dsn, controller_tls)
 sink_db = PostgresConnectionFactory(sink_dsn, sink_tls)
-authority = PostgresLeadershipAuthority(
+database_authority = PostgresLeadershipAuthority(
     authority_db, sink_connection_factory=sink_db
 )
 forwarder = DatabaseForwarder(
-    local_store, authority, identity.zone_id, identity.node_id,
+    local_store, database_authority, identity.zone_id, identity.node_id,
     zone_manager.get_controller,
     is_controller=lambda: zone_manager.get_role() == ZoneRole.CONTROLLER,
 )
@@ -62,20 +62,20 @@ forwarder = DatabaseForwarder(
 row-locked PostgreSQL transaction commits. Lease acquisitions increment a per-zone fencing
 number that is never reset; sink transactions reject expired or superseded tokens. Apply
 `migrations/001_postgres_fencing.sql` as a deployment administrator and configure distinct,
-least-privilege PostgreSQL roles for eligible controller candidates and sink writers. Runtime
+least-privilege PostgreSQL roles for database-authority clients and sink writers. Runtime
 connections use mutual TLS with server certificate verification; PostgreSQL must enforce
 client-certificate authentication and map each node certificate to its own database role.
 Install the optional dependency with `pip install -e ".[postgres]"`.
 
-The candidate role needs only `SELECT`, `INSERT`, and `UPDATE` on
+The database-authority role needs only `SELECT`, `INSERT`, and `UPDATE` on
 `network_monitor_zone_leases`. The sink role needs only `EXECUTE` on
 `network_monitor_check_fence` and `network_monitor_insert_metric`; never grant it direct
 table access. The security-definer database functions verify the active fence and map
 `SESSION_USER` to an authorized zone/node principal before inserting. Configure PostgreSQL
 `pg_hba.conf` with `hostssl` and `cert` authentication (or `clientcert=verify-full`), and
-map certificate identities to individual node roles. Keep controller-authority credentials
-only on approved election candidates. The application cannot replace server-side PostgreSQL
-role grants or certificate validation.
+map certificate identities to individual node roles. Keep database-authority credentials
+only on nodes permitted to forward for their zone. Zone election voters do not need PostgreSQL
+credentials. The application cannot replace server-side PostgreSQL role grants or certificate validation.
 
 After creating the per-node login roles, grant privileges explicitly, for example:
 

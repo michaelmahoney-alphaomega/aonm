@@ -107,6 +107,6 @@ REVOKE ALL ON FUNCTION public.network_monitor_insert_metric(
 ) FROM PUBLIC;
 
 -- Grant per-node roles explicitly. Example separation:
---   controller-candidate role: SELECT, INSERT, UPDATE on zone_leases
+--   database-authority role: SELECT, INSERT, UPDATE on zone_leases
 --   authorized sink role: EXECUTE on check_fence and insert_metric only
 -- Never grant sink roles direct table access.
