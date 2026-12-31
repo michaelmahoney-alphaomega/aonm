@@ -2,9 +2,12 @@ node:
   id: den-node-001
   zone: denver
 transport:
+  bind_address: 0.0.0.0
   port: 8500
-  bootstrap_peers: [10.10.1.11, 10.10.1.12]
   tls_required: true
+  ca_file: ./certs/zone-ca.pem
+  certificate_file: ./certs/den-node-001.crt
+  private_key_file: ./certs/den-node-001.key
 storage:
   sqlite_path: ./node.sqlite3
   postgres:
@@ -21,7 +24,9 @@ storage:
     forward_interval_seconds: 0.5
     batch_size: 100
 zone:
-  membership_manifest: ./membership.signed.json
+  # JSON envelope with base64 `manifest_payload` and `manifest_signature`.
+  membership_manifest: ./membership.bundle.json
+  membership_public_key: ./certs/membership-ed25519-public.pem
   election:
     heartbeat_interval_ms: 1000
     timeout_min_ms: 3000

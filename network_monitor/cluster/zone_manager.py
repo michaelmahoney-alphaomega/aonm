@@ -1,6 +1,7 @@
 """Quorum-elected zone controller with voter-granted, durable leadership leases."""
 from __future__ import annotations
 import random
+import logging
 import threading
 import time
 import uuid
@@ -13,6 +14,8 @@ from network_monitor.models import (NodeIdentity, ZoneMembership, ZoneRole,
                                     Message, MessageType)
 from network_monitor.storage.local_store import LocalStore
 from network_monitor.network.transport import TransportManager
+
+LOG = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class ElectionSettings:
@@ -90,7 +93,10 @@ class ZoneManager(ManagedService):
             self.role=role
             if self.on_role_changed: self.on_role_changed(old,role)
     def _send(self, target: str, typ: MessageType, payload: dict) -> None:
-        self.transport.send(target,Message(str(uuid.uuid4()),typ,self.identity.node_id,target,payload,self.election.term))
+        try:
+            self.transport.send(target,Message(str(uuid.uuid4()),typ,self.identity.node_id,target,payload,self.election.term))
+        except (OSError, ConnectionError, TimeoutError, RuntimeError, KeyError) as exc:
+            LOG.debug("Deferring %s message to %s: %s", typ.name, target, exc)
     def _broadcast(self, typ: MessageType, payload: dict, voters_only: bool = False) -> None:
         for member in self.membership.members:
             if member.node_id != self.identity.node_id and (not voters_only or member.can_vote):

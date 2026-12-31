@@ -13,8 +13,9 @@ Every node buffers locally. A recovered former controller rejoins as a member an
 
 ## Agreed decisions
 - Roles are dynamic; nodes can monitor while acting as controller.
-- Controller discovery is dynamic but membership is administratively static.
-- Membership changes require a separate one-time registration using secrets outside zone configuration; approved signed/versioned manifests propagate within the zone.
+- Controller discovery is dynamic, but membership is static for initial deployments.
+- Adding or removing a node in an initial deployment requires an operator-approved, signed membership update and redeployment/restart of the zone nodes. A certificate or enrollment token alone does not activate membership.
+- Dynamic membership onboarding and voter-set changes are deferred until the transition protocol is designed and implemented.
 - Voting and controller eligibility are separate permissions; controller candidates must be voters.
 - Election requires a majority of *configured* voters, not just reachable voters.
 - Network reachability/topology informs candidate suitability, not authorization.
@@ -122,12 +123,20 @@ the node is already removed from registrar membership, and
 membership, and the deployment TLS stack must enforce revocation status. These hooks do not
 distribute manifests or terminate existing peer connections automatically.
 
-## Open decisions
-Voter-set reconfiguration protocol, reachability scoring, buffer limits, PostgreSQL failover policy, CA/manifest signer key custody, automated membership distribution.
+## Deferred TODOs
+- **Dynamic membership changes:** Add a controller-coordinated, serialized transition with durable transition ID and phase. Do not start a second membership change until the first is finalized.
+- **Transition agreement and recovery:** Require acknowledgments from the configured voters for ordinary member changes. Voter-set changes require a safe old/new quorum transition; persist progress so a successor controller can resume it after failover. Never infer completion from a timeout or silently lower the quorum.
+- **Membership distribution:** Stage signed/versioned manifests, collect acknowledgments, activate only when the required voters agree, and apply updates to running transports and ZoneManagers. Define behavior for offline nodes and stale manifests.
+- **Emergency revocation:** Preserve immediate certificate quarantine while keeping election quorum changes separate; document the availability consequences if a removed voter prevents a safe transition.
+- **Initial deployment path:** Complete and validate a successful deployment with static membership; adding/removing nodes requires redeployment until the dynamic transition work above is complete.
+- Also resolve reachability scoring, buffer limits, PostgreSQL failover policy, and CA/manifest signer key custody.
 
 ## Build sequence
-1. Complete service wiring and run an end-to-end multi-node lifecycle test with PostgreSQL.
+1. Complete service wiring and validate an end-to-end multi-node deployment using static membership.
 2. Plan database failover behavior and operational certificate rotation.
-3. Add pollers, alerts and automated membership distribution.
+3. Add pollers and alerts.
+4. Implement dynamic membership transitions and distribution from the deferred TODOs.
 
-Run `python -m network_monitor` for a scaffold status message. No monitoring services start yet.
+Install with `pip install '.[postgres]'`, copy `config.example.yaml` to `config.yaml`, and provision the referenced TLS credentials, PostgreSQL roles, signed membership bundle, and pinned Ed25519 public key. Apply `migrations/001_postgres_fencing.sql` separately with a deployment administrator; the node does not run privileged migrations.
+
+Start a node with `python -m network_monitor --config config.yaml`. The runtime verifies the signed static membership before opening the local store, then supervises mutual-TLS transport, election, durable queues, and PostgreSQL forwarding. Poller plugins are not implemented yet, so the runtime currently produces no probe metrics.
