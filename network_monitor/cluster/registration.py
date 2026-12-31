@@ -51,11 +51,27 @@ class CertificateIssuer(Protocol):
 
     Implementations must verify the CSR signature and issue a certificate whose
     identity and usages match the approved member, never a caller-provided identity.
+    Renewal must revoke the superseded serial before it returns successfully.
     """
 
     def issue(
         self, *, zone_id: str, member: MemberInfo, csr_pem: bytes
     ) -> "IssuedCertificate": ...
+
+
+
+    def renew(
+        self,
+        *,
+        zone_id: str,
+        member: MemberInfo,
+        current_serial: str,
+        csr_pem: bytes,
+    ) -> "IssuedCertificate": ...
+
+    def revoke(
+        self, *, zone_id: str, node_id: str, serial_number: str
+    ) -> None: ...
 
 
 class ManifestSigner(Protocol):
@@ -82,6 +98,16 @@ class EnrollmentResult:
     certificate_pem: bytes
     manifest_payload: bytes
     manifest_signature: bytes
+
+
+@dataclass(frozen=True)
+class RevocationResult:
+    node_id: str
+    serial_number: str
+    manifest_payload: bytes
+    manifest_signature: bytes
+    ca_revoked: bool
+    ca_error: str | None = None
 
 
 def _validate_member(member: MemberInfo) -> None:
@@ -245,6 +271,24 @@ class SQLiteRegistrationStore:
                         certificate_pem BLOB NOT NULL,
                         issued_at REAL NOT NULL
                     );
+                    CREATE TABLE IF NOT EXISTS certificate_history (
+                        serial_number TEXT PRIMARY KEY,
+                        node_id TEXT NOT NULL,
+                        certificate_pem BLOB NOT NULL,
+                        status TEXT NOT NULL CHECK (
+                            status IN ('active', 'superseded', 'revocation_pending', 'revoked')
+                        ),
+                        issued_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO certificate_history
+                        (serial_number, node_id, certificate_pem, status, issued_at, updated_at)
+                    SELECT serial_number, node_id, certificate_pem, 'active', issued_at, issued_at
+                    FROM issued_certificates
                     """
                 )
                 initial = self.initial_membership
@@ -452,6 +496,18 @@ class SQLiteRegistrationStore:
                     ),
                 )
                 db.execute(
+                    "INSERT INTO certificate_history "
+                    "(serial_number, node_id, certificate_pem, status, issued_at, updated_at) "
+                    "VALUES (?, ?, ?, 'active', ?, ?)",
+                    (
+                        certificate.serial_number,
+                        member.node_id,
+                        certificate.certificate_pem,
+                        self.clock(),
+                        self.clock(),
+                    ),
+                )
+                db.execute(
                     "UPDATE enrollment_tokens SET completed_certificate=?, "
                     "completed_manifest=?, completed_signature=? "
                     "WHERE token_hash=? AND completed_manifest IS NULL",
@@ -473,6 +529,182 @@ class SQLiteRegistrationStore:
                 db.execute("ROLLBACK")
                 raise
 
+    def get_active_certificate(self, node_id: str) -> tuple[str, bytes] | None:
+        with self._lock:
+            row = self._db().execute(
+                "SELECT serial_number, certificate_pem FROM issued_certificates "
+                "WHERE node_id=?",
+                (node_id,),
+            ).fetchone()
+            return (row[0], bytes(row[1])) if row else None
+
+    def renew_certificate(
+        self,
+        node_id: str,
+        expected_serial: str,
+        certificate: IssuedCertificate,
+        signer: ManifestSigner,
+    ) -> EnrollmentResult:
+        if (
+            not isinstance(certificate.certificate_pem, bytes)
+            or not certificate.certificate_pem
+            or len(certificate.certificate_pem) > MAX_CERTIFICATE_BYTES
+            or not isinstance(certificate.serial_number, str)
+            or not certificate.serial_number
+            or certificate.serial_number == expected_serial
+        ):
+            raise RegistrationError("Issuer returned an invalid replacement certificate")
+        db = self._db()
+        with self._lock:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                active = db.execute(
+                    "SELECT serial_number FROM issued_certificates WHERE node_id=?",
+                    (node_id,),
+                ).fetchone()
+                if active is None or active[0] != expected_serial:
+                    raise RegistrationRejected("Presented certificate is no longer active")
+                membership_row = db.execute(
+                    "SELECT zone_id, version, members_json "
+                    "FROM registrar_membership WHERE id=1"
+                ).fetchone()
+                zone_id, version, members_json = membership_row
+                members = tuple(
+                    self._decode_member(item) for item in json.loads(members_json)
+                )
+                if not any(member.node_id == node_id for member in members):
+                    raise RegistrationRejected("Node is not an active member")
+                payload = _membership_payload(ZoneMembership(zone_id, version, members))
+                signature = signer.sign(payload)
+                if (
+                    not isinstance(signature, bytes)
+                    or not signature
+                    or len(payload) > MAX_MANIFEST_BYTES
+                    or len(signature) > MAX_CERTIFICATE_BYTES
+                ):
+                    raise RegistrationError("Manifest signer returned an invalid signature")
+                now = self.clock()
+                changed = db.execute(
+                    "UPDATE certificate_history SET status='superseded', updated_at=? "
+                    "WHERE serial_number=? AND node_id=? AND status='active'",
+                    (now, expected_serial, node_id),
+                ).rowcount
+                if changed != 1:
+                    raise RegistrationRejected("Certificate is no longer active")
+                db.execute(
+                    "INSERT INTO certificate_history "
+                    "(serial_number, node_id, certificate_pem, status, issued_at, updated_at) "
+                    "VALUES (?, ?, ?, 'active', ?, ?)",
+                    (
+                        certificate.serial_number,
+                        node_id,
+                        certificate.certificate_pem,
+                        now,
+                        now,
+                    ),
+                )
+                db.execute(
+                    "UPDATE issued_certificates SET serial_number=?, certificate_pem=?, issued_at=? "
+                    "WHERE node_id=? AND serial_number=?",
+                    (
+                        certificate.serial_number,
+                        certificate.certificate_pem,
+                        now,
+                        node_id,
+                        expected_serial,
+                    ),
+                )
+                db.execute("COMMIT")
+                return EnrollmentResult(node_id, certificate.certificate_pem, payload, signature)
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def stage_revocation(
+        self, node_id: str, signer: ManifestSigner
+    ) -> RevocationResult:
+        db = self._db()
+        with self._lock:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                active = db.execute(
+                    "SELECT serial_number FROM issued_certificates WHERE node_id=?",
+                    (node_id,),
+                ).fetchone()
+                if active is None:
+                    raise RegistrationRejected("Node has no active certificate")
+                zone_id, version, members_json = db.execute(
+                    "SELECT zone_id, version, members_json "
+                    "FROM registrar_membership WHERE id=1"
+                ).fetchone()
+                current = json.loads(members_json)
+                updated_members = [
+                    item for item in current if item["node_id"] != node_id
+                ]
+                if len(updated_members) == len(current):
+                    raise RegistrationRejected("Node is not an active member")
+                members = tuple(
+                    self._decode_member(item) for item in updated_members
+                )
+                if not any(member.can_vote for member in members):
+                    raise RegistrationError("Cannot revoke the zone's last voter")
+                if not any(member.can_control for member in members):
+                    raise RegistrationError("Cannot revoke the zone's last controller candidate")
+                membership = ZoneMembership(zone_id, version + 1, members)
+                payload = _membership_payload(membership)
+                signature = signer.sign(payload)
+                if (
+                    len(payload) > MAX_MANIFEST_BYTES
+                    or not isinstance(signature, bytes)
+                    or not signature
+                    or len(signature) > MAX_CERTIFICATE_BYTES
+                ):
+                    raise RegistrationError("Manifest signer returned an invalid signature")
+                now = self.clock()
+                changed = db.execute(
+                    "UPDATE certificate_history SET status='revocation_pending', updated_at=? "
+                    "WHERE serial_number=? AND node_id=? AND status='active'",
+                    (now, active[0], node_id),
+                ).rowcount
+                if changed != 1:
+                    raise RegistrationRejected("Certificate is not active")
+                db.execute(
+                    "DELETE FROM issued_certificates WHERE node_id=? AND serial_number=?",
+                    (node_id, active[0]),
+                )
+                db.execute(
+                    "UPDATE registrar_membership SET version=?, members_json=? WHERE id=1",
+                    (
+                        membership.version,
+                        json.dumps(
+                            updated_members, sort_keys=True, separators=(",", ":")
+                        ),
+                    ),
+                )
+                db.execute("COMMIT")
+                return RevocationResult(node_id, active[0], payload, signature, False)
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+
+    def pending_revocations(self) -> list[tuple[str, str]]:
+        with self._lock:
+            rows = self._db().execute(
+                "SELECT node_id, serial_number FROM certificate_history "
+                "WHERE status='revocation_pending' ORDER BY issued_at"
+            ).fetchall()
+            return [(row[0], row[1]) for row in rows]
+
+    def complete_revocation(self, node_id: str, serial_number: str) -> None:
+        with self._lock:
+            changed = self._db().execute(
+                "UPDATE certificate_history SET status='revoked', updated_at=? "
+                "WHERE node_id=? AND serial_number=? AND status='revocation_pending'",
+                (self.clock(), node_id, serial_number),
+            ).rowcount
+            if changed != 1:
+                raise RegistrationError("Certificate is not pending revocation")
+
     def load_membership(self) -> ZoneMembership:
         with self._lock:
             row = self._db().execute(
@@ -483,6 +715,26 @@ class SQLiteRegistrationStore:
                 raise RuntimeError("Registrar membership is missing")
             members = tuple(self._decode_member(item) for item in json.loads(row[2]))
             return ZoneMembership(row[0], row[1], members)
+
+    def active_member(self, node_id: str) -> MemberInfo | None:
+        with self._lock:
+            row = self._db().execute(
+                "SELECT members_json FROM registrar_membership WHERE id=1"
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Registrar membership is missing")
+            for item in json.loads(row[0]):
+                if item["node_id"] == node_id:
+                    return self._decode_member(item)
+            return None
+
+    def get_certificate_history_status(self, serial_number: str) -> str | None:
+        with self._lock:
+            row = self._db().execute(
+                "SELECT status FROM certificate_history WHERE serial_number=?",
+                (serial_number,),
+            ).fetchone()
+            return row[0] if row else None
 
     def __enter__(self) -> "SQLiteRegistrationStore":
         self.open()
@@ -500,10 +752,13 @@ class RegistrationManager:
         store: SQLiteRegistrationStore,
         certificate_issuer: CertificateIssuer,
         manifest_signer: ManifestSigner,
+        *,
+        authorize_revocation: Callable[[str], bool] | None = None,
     ) -> None:
         self.store = store
         self.certificate_issuer = certificate_issuer
         self.manifest_signer = manifest_signer
+        self.authorize_revocation = authorize_revocation or (lambda _node_id: False)
 
     def create_enrollment_token(
         self, approved_member: MemberInfo, *, ttl_seconds: float = 600
@@ -536,6 +791,113 @@ class RegistrationManager:
             self.manifest_signer,
         )
 
+    def renew_certificate(
+        self,
+        authenticated_node_id: str,
+        authenticated_serial: str,
+        csr_pem: bytes,
+    ) -> EnrollmentResult:
+        """Renew after a trusted mTLS adapter validates the presented active cert."""
+        if not isinstance(csr_pem, bytes) or not 1 <= len(csr_pem) <= MAX_CSR_BYTES:
+            raise RegistrationError("CSR is empty or too large")
+        if not authenticated_node_id or not authenticated_serial:
+            raise RegistrationRejected("An authenticated active certificate is required")
+        active = self.store.get_active_certificate(authenticated_node_id)
+        if active is None or not hmac.compare_digest(active[0], authenticated_serial):
+            raise RegistrationRejected("Presented certificate is no longer active")
+        member = self.store.active_member(authenticated_node_id)
+        if member is None:
+            raise RegistrationRejected("Node is not an active member")
+        certificate = self.certificate_issuer.renew(
+            zone_id=self.store.load_membership().zone_id,
+            member=member,
+            current_serial=authenticated_serial,
+            csr_pem=csr_pem,
+        )
+        return self.store.renew_certificate(
+            authenticated_node_id,
+            authenticated_serial,
+            certificate,
+            self.manifest_signer,
+        )
+
+    def revoke_node(self, node_id: str) -> RevocationResult:
+        """Operator-only revocation; membership is withdrawn before contacting the CA.
+
+        The caller must publish the returned signed manifest to every node. If the
+        CA is temporarily unavailable, ``ca_revoked`` is false and the revocation
+        remains pending for ``retry_pending_revocations``.
+        """
+        if not node_id or not self.authorize_revocation(node_id):
+            raise RegistrationRejected("Operator is not authorized to revoke this node")
+        staged = self.store.stage_revocation(node_id, self.manifest_signer)
+        try:
+            self.certificate_issuer.revoke(
+                zone_id=self.store.load_membership().zone_id,
+                node_id=node_id,
+                serial_number=staged.serial_number,
+            )
+        except Exception as exc:
+            LOG.exception("CA revocation pending for node %s", node_id)
+            return RevocationResult(
+                staged.node_id,
+                staged.serial_number,
+                staged.manifest_payload,
+                staged.manifest_signature,
+                False,
+                f"{type(exc).__name__}: {exc}",
+            )
+        self.store.complete_revocation(node_id, staged.serial_number)
+        return RevocationResult(
+            staged.node_id,
+            staged.serial_number,
+            staged.manifest_payload,
+            staged.manifest_signature,
+            True,
+        )
+
+    def retry_pending_revocations(self) -> list[RevocationResult]:
+        """Retry CA revocation for nodes already removed from signed membership."""
+        zone_id = self.store.load_membership().zone_id
+        membership = self.store.load_membership()
+        payload = _membership_payload(membership)
+        signature = self.manifest_signer.sign(payload)
+        if (
+            len(payload) > MAX_MANIFEST_BYTES
+            or not isinstance(signature, bytes)
+            or not signature
+            or len(signature) > MAX_CERTIFICATE_BYTES
+        ):
+            raise RegistrationError("Manifest signer returned an invalid signature")
+        results: list[RevocationResult] = []
+        for node_id, serial_number in self.store.pending_revocations():
+            try:
+                self.certificate_issuer.revoke(
+                    zone_id=zone_id,
+                    node_id=node_id,
+                    serial_number=serial_number,
+                )
+            except Exception as exc:
+                LOG.exception("CA revocation retry pending for node %s", node_id)
+                results.append(
+                    RevocationResult(
+                        node_id,
+                        serial_number,
+                        payload,
+                        signature,
+                        False,
+                        f"{type(exc).__name__}: {exc}",
+                    )
+                )
+                continue
+            self.store.complete_revocation(node_id, serial_number)
+            results.append(
+                RevocationResult(
+                    node_id, serial_number, payload, signature, True
+                )
+            )
+        return results
+
 
 def install_membership_result(
     result: EnrollmentResult,
@@ -551,6 +913,18 @@ def install_membership_result(
         member.node_id == expected_node_id for member in membership.members
     ):
         raise RegistrationError("Enrollment result does not authorize this node")
+    local_store.save_membership(membership)
+    return membership
+
+
+def install_signed_membership(
+    payload: bytes,
+    signature: bytes,
+    verifier: ManifestVerifier,
+    local_store: LocalStore,
+) -> ZoneMembership:
+    """Verify and persist a signed membership update, including revocations."""
+    membership = verify_membership_manifest(payload, signature, verifier)
     local_store.save_membership(membership)
     return membership
 
@@ -599,16 +973,25 @@ class RegistrationHTTPSService(ManagedService):
         certificate_file: str,
         private_key_file: str,
         max_workers: int = 16,
+        client_ca_file: str | None = None,
+        resolve_client_certificate: Callable[[bytes], tuple[str, str]] | None = None,
     ) -> None:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(certificate_file, private_key_file)
+        if (client_ca_file is None) != (resolve_client_certificate is None):
+            raise ValueError(
+                "client_ca_file and resolve_client_certificate must be configured together"
+            )
+        if client_ca_file is not None:
+            context.load_verify_locations(cafile=client_ca_file)
+            context.verify_mode = ssl.CERT_OPTIONAL
 
         class Handler(BaseHTTPRequestHandler):
             server_version = "NetworkMonitorRegistrar/1"
 
             def do_POST(self) -> None:
-                if self.path != "/v1/enroll":
+                if self.path not in ("/v1/enroll", "/v1/renew"):
                     self._respond(404, {"error": "not found"})
                     return
                 try:
@@ -628,13 +1011,34 @@ class RegistrationHTTPSService(ManagedService):
                 try:
                     body = self.rfile.read(length)
                     request = json.loads(body.decode("utf-8"))
-                    if not isinstance(request, dict) or set(request) != {"token", "csr_pem"}:
-                        raise RegistrationError("invalid request")
-                    if not isinstance(request["token"], str) or not isinstance(request["csr_pem"], str):
-                        raise RegistrationError("invalid request")
-                    result = self.server.registration_manager.enroll(
-                        request["token"], request["csr_pem"].encode("utf-8")
+                    expected_fields = (
+                        {"token", "csr_pem"}
+                        if self.path == "/v1/enroll"
+                        else {"csr_pem"}
                     )
+                    if not isinstance(request, dict) or set(request) != expected_fields:
+                        raise RegistrationError("invalid request")
+                    if not isinstance(request["csr_pem"], str):
+                        raise RegistrationError("invalid request")
+                    csr_pem = request["csr_pem"].encode("utf-8")
+                    if self.path == "/v1/enroll":
+                        if not isinstance(request["token"], str):
+                            raise RegistrationError("invalid request")
+                        result = self.server.registration_manager.enroll(
+                            request["token"], csr_pem
+                        )
+                    else:
+                        if resolve_client_certificate is None:
+                            self._respond(404, {"error": "renewal is not configured"})
+                            return
+                        peer_certificate = self.connection.getpeercert(binary_form=True)
+                        if not peer_certificate:
+                            self._respond(401, {"error": "active client certificate required"})
+                            return
+                        node_id, serial_number = resolve_client_certificate(peer_certificate)
+                        result = self.server.registration_manager.renew_certificate(
+                            node_id, serial_number, csr_pem
+                        )
                 except RegistrationRejected:
                     self._respond(401, {"error": "enrollment rejected"})
                     return
@@ -645,15 +1049,7 @@ class RegistrationHTTPSService(ManagedService):
                     LOG.exception("Registration request failed")
                     self._respond(502, {"error": "registration provider failed"})
                     return
-                self._respond(
-                    200,
-                    {
-                        "node_id": result.node_id,
-                        "certificate_pem": base64.b64encode(result.certificate_pem).decode("ascii"),
-                        "manifest_payload": base64.b64encode(result.manifest_payload).decode("ascii"),
-                        "manifest_signature": base64.b64encode(result.manifest_signature).decode("ascii"),
-                    },
-                )
+                self._respond(200, _encode_enrollment_result(result))
 
             def _respond(self, status: int, payload: dict[str, str]) -> None:
                 data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -788,3 +1184,85 @@ def request_enrollment(
         return EnrollmentResult(payload["node_id"], certificate, manifest, signature)
     except (TypeError, ValueError, KeyError) as exc:
         raise RegistrationError("Registrar returned an invalid enrollment response") from exc
+
+
+def _encode_enrollment_result(result: EnrollmentResult) -> dict[str, str]:
+    return {
+        "node_id": result.node_id,
+        "certificate_pem": base64.b64encode(result.certificate_pem).decode("ascii"),
+        "manifest_payload": base64.b64encode(result.manifest_payload).decode("ascii"),
+        "manifest_signature": base64.b64encode(result.manifest_signature).decode("ascii"),
+    }
+
+
+def request_certificate_renewal(
+    registrar_url: str,
+    csr_pem: bytes,
+    *,
+    registrar_ca_file: str,
+    node_certificate_file: str,
+    node_private_key_file: str,
+    timeout: float = 10,
+) -> EnrollmentResult:
+    """Renew over outbound HTTPS while authenticating with the current node certificate."""
+    parsed_url = urlsplit(registrar_url)
+    if (
+        parsed_url.scheme != "https"
+        or not parsed_url.hostname
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+    ):
+        raise ValueError("Registrar URL must be an HTTPS URL without query or fragment")
+    if not isinstance(csr_pem, bytes) or not 1 <= len(csr_pem) <= MAX_CSR_BYTES:
+        raise ValueError("CSR is empty or too large")
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise ValueError("timeout must be positive")
+    context = ssl.create_default_context(cafile=registrar_ca_file)
+    context.load_cert_chain(node_certificate_file, node_private_key_file)
+    request = Request(
+        registrar_url.rstrip("/") + "/v1/renew",
+        data=json.dumps(
+            {"csr_pem": csr_pem.decode("utf-8")}, separators=(",", ":")
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    class RejectRedirects(HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, new_url):
+            return None
+
+    opener = build_opener(RejectRedirects(), HTTPSHandler(context=context))
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            response_body = response.read(MAX_HTTP_RESPONSE_BYTES + 1)
+            if len(response_body) > MAX_HTTP_RESPONSE_BYTES:
+                raise RegistrationError("Registrar response is too large")
+            payload = json.loads(response_body.decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError) as exc:
+        raise RegistrationError("Could not complete certificate renewal") from exc
+    try:
+        if not isinstance(payload, dict) or set(payload) != {
+            "node_id", "certificate_pem", "manifest_payload", "manifest_signature"
+        }:
+            raise ValueError("invalid response envelope")
+        if not all(
+            isinstance(payload[key], str)
+            for key in ("node_id", "certificate_pem", "manifest_payload", "manifest_signature")
+        ):
+            raise ValueError("invalid response values")
+        certificate = base64.b64decode(payload["certificate_pem"], validate=True)
+        manifest = base64.b64decode(payload["manifest_payload"], validate=True)
+        signature = base64.b64decode(payload["manifest_signature"], validate=True)
+        if len(certificate) > MAX_CERTIFICATE_BYTES or len(manifest) > MAX_MANIFEST_BYTES:
+            raise ValueError("oversized response")
+        return EnrollmentResult(payload["node_id"], certificate, manifest, signature)
+    except (TypeError, ValueError, KeyError) as exc:
+        raise RegistrationError("Registrar returned an invalid renewal response") from exc

@@ -98,12 +98,36 @@ VALUES ('den-node-001-sink', 'denver', 'den-node-001', TRUE);
 The client certificate identity must map to the role named in that connection's DSN;
 do not share a role or private key among nodes.
 
+## Certificate lifecycle hooks
+The CA remains deployment-provided through `CertificateIssuer`. Its `renew` implementation
+must validate the replacement CSR for the already-approved node and revoke the superseded
+serial; `revoke` must revoke the named serial. The registrar stores certificate history and
+requires the currently active serial before rotation.
+
+Renewal is `RegistrationManager.renew_certificate(node_id, active_serial, csr_pem)`. The
+`node_id` and serial must come from a trusted mTLS client-certificate validator, not from an
+HTTP request body. For HTTPS, configure `RegistrationHTTPSService` with `client_ca_file` and
+`resolve_client_certificate`; the latter receives the TLS-verified certificate DER and returns
+its authorized node ID and serial. Nodes call `request_certificate_renewal` using their active
+certificate and locally held private key. The returned signed membership is unchanged and the
+new certificate must be installed in the node's secure key store.
+
+Revocation is an operator-only in-process call. Configure `authorize_revocation` with the
+deployment's authenticated operator check before calling
+`RegistrationManager.revoke_node(node_id)`. It first removes the node from the signed
+membership and invalidates the registrar's active serial, then requests CA revocation. Publish
+the returned manifest to all nodes. If the CA is unavailable, the result has `ca_revoked=False`;
+the node is already removed from registrar membership, and
+`retry_pending_revocations()` retries the CA operation. Nodes must apply the newer signed
+membership, and the deployment TLS stack must enforce revocation status. These hooks do not
+distribute manifests or terminate existing peer connections automatically.
+
 ## Open decisions
-Voter-set reconfiguration protocol, reachability scoring, buffer limits, PostgreSQL failover policy, CA/manifest signer key custody, certificate renewal and revocation.
+Voter-set reconfiguration protocol, reachability scoring, buffer limits, PostgreSQL failover policy, CA/manifest signer key custody, automated membership distribution.
 
 ## Build sequence
 1. Complete service wiring and run an end-to-end multi-node lifecycle test with PostgreSQL.
 2. Plan database failover behavior and operational certificate rotation.
-3. Add certificate renewal/revocation, pollers and alerts.
+3. Add pollers, alerts and automated membership distribution.
 
 Run `python -m network_monitor` for a scaffold status message. No monitoring services start yet.
