@@ -71,6 +71,22 @@ connections use mutual TLS with server certificate verification; PostgreSQL must
 client-certificate authentication and map each node certificate to its own database role.
 Install the optional dependency with `pip install -e ".[postgres]"`.
 
+### Local PostgreSQL integration tests
+
+On Windows, configure local PostgreSQL credentials in `%APPDATA%\postgresql\pgpass.conf`
+or set `PGPASSWORD`, then run:
+
+```powershell
+.\scripts\setup_postgres_integration.ps1
+```
+
+The script creates (but never drops) the dedicated `aonm_integration_test` database,
+applies the fencing migration, and runs opt-in tests against the live database. These
+tests cover forwarding, lease renewal and release, stale-token rejection, and idempotent
+metric insertion. Use a disposable local PostgreSQL instance; the script connects with
+the configured `AdminUser` because the migration and cleanup require database-owner
+privileges.
+
 The database-authority role needs only `SELECT`, `INSERT`, and `UPDATE` on
 `network_monitor_zone_leases`. The sink role needs only `EXECUTE` on
 `network_monitor_check_fence` and `network_monitor_insert_metric`; never grant it direct
