@@ -36,7 +36,7 @@ class LeaseLostError(RuntimeError):
 
 
 class PostgresLeadershipAuthority:
-    """Lease authority shared by all nodes through PostgreSQL row locking.
+    """Database-forwarding lease authority shared through PostgreSQL row locking.
 
     ``connection_factory`` should return a new DB-API connection to the zone's
     authoritative PostgreSQL primary. Credentials and TLS settings belong in
@@ -117,7 +117,7 @@ class PostgresLeadershipAuthority:
         return int(match.group(1)), nonce
 
     def acquire(self, zone_id: str, node_id: str, term: int) -> str | None:
-        """Acquire an expired/unowned lease for a strictly newer election term."""
+        """Acquire an expired/unowned DB lease using a monotonic fencing number."""
         self._validate_identity(zone_id, node_id, term)
         if term == 0:
             raise ValueError("controller terms must be positive")
@@ -145,7 +145,7 @@ class PostgresLeadershipAuthority:
             if row is None:
                 raise RuntimeError("Lease row disappeared while locked")
             current_term, lease_active = row
-            if bool(lease_active) or term <= int(current_term):
+            if bool(lease_active) or term < int(current_term):
                 return None
 
             cursor.execute(

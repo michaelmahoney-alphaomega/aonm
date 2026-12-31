@@ -60,13 +60,17 @@ class PostgresAuthorityTests(unittest.TestCase):
         self.assertEqual(connection.commits, 1)
         self.assertTrue(connection.closed)
 
-    def test_acquire_rejects_live_lease_and_nonincreasing_term(self):
+    def test_acquire_rejects_live_lease_and_older_term(self):
         authority, cursor, _ = self.authority([(5, True)])
         self.assertIsNone(authority.acquire("zone-a", "node-2", 6))
         self.assertEqual(len(cursor.executed), 2)
 
+        authority, cursor, _ = self.authority([(5, False), (8,)])
+        self.assertEqual(authority.acquire("zone-a", "node-2", 5).split(":")[0], "8")
+        self.assertEqual(len(cursor.executed), 3)
+
         authority, cursor, _ = self.authority([(5, False)])
-        self.assertIsNone(authority.acquire("zone-a", "node-2", 5))
+        self.assertIsNone(authority.acquire("zone-a", "node-2", 4))
         self.assertEqual(len(cursor.executed), 2)
 
     def test_renew_verify_and_release_bind_exact_token(self):

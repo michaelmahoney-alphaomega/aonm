@@ -12,7 +12,7 @@ storage:
     sink_dsn: postgresql://den-node-001-sink@postgres.example:5432/network_monitor
     tls:
       root_certificate: ./certs/postgres-ca.pem
-      # Provision authority credentials only to eligible candidates.
+      # Provision database authority credentials only to nodes permitted to forward.
       # Use distinct database roles and client certificates for both connections.
       authority_certificate: ./certs/den-node-001-controller.crt
       authority_key: ./certs/den-node-001-controller.key
@@ -27,4 +27,6 @@ zone:
     timeout_min_ms: 3000
     timeout_max_ms: 5000
     hung_attempt_timeout_ms: 10000
+    leader_lease_duration_ms: 2000
+    clock_skew_margin_ms: 250
     automatic_failback: false

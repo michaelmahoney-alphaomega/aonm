@@ -1,5 +1,6 @@
 import unittest
 from contextlib import contextmanager
+import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -27,8 +28,27 @@ class FakeAuthority:
     def __init__(self):
         self.cursor = FakeCursor()
         self.grants = []
+        self.acquisitions = []
+        self.renewals = []
+        self.releases = []
         self.reject = False
         self.fail_commit = False
+        self.next_token = "db-fence"
+        self.fail_acquire = False
+        self.renew_result = True
+
+    def acquire(self, zone_id, node_id, term):
+        self.acquisitions.append((zone_id, node_id, term))
+        if self.fail_acquire:
+            raise ConnectionError("database unavailable")
+        return self.next_token
+
+    def renew(self, zone_id, node_id, term, token):
+        self.renewals.append((zone_id, node_id, term, token))
+        return self.renew_result
+
+    def release(self, zone_id, node_id, term, token):
+        self.releases.append((zone_id, node_id, term, token))
 
     @contextmanager
     def fenced_transaction(self, zone_id, node_id, term, token):
@@ -55,7 +75,7 @@ class Tests(unittest.TestCase):
             self.authority,
             "zone",
             node_id,
-            get_controller=lambda: ControllerInfo(node_id, 7, "9:nonce"),
+            get_controller=lambda: ControllerInfo(node_id, 7, "zone:7:opaque"),
             is_controller=is_controller,
             settings=ForwarderSettings(batch_size=10),
         )
@@ -68,11 +88,12 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(forwarded, 1)
         self.assertEqual(self.store.get_inbound_depth(), 0)
-        self.assertEqual(self.authority.grants, [("zone", "B", 7, "9:nonce")])
+        self.assertEqual(self.authority.acquisitions, [("zone", "B", 7)])
+        self.assertEqual(self.authority.grants, [("zone", "B", 7, "db-fence")])
         self.assertIn("network_monitor_insert_metric", self.authority.cursor.executions[0][0])
         self.assertEqual(
             self.authority.cursor.executions[0][1][:4],
-            ("zone", "B", 7, "9:nonce"),
+            ("zone", "B", 7, "db-fence"),
         )
 
     def test_member_does_not_drain_inbox(self):
@@ -82,6 +103,36 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.forwarder(is_controller=lambda: False).tick(), 0)
         self.assertEqual(self.store.get_inbound_depth(), 1)
         self.assertEqual(self.authority.grants, [])
+        self.assertEqual(self.authority.acquisitions, [])
+
+    def test_controller_check_defaults_to_deny(self):
+        message = Message("m-no-role", MessageType.METRIC, "A", "B", {"x": 1})
+        self.store.accept_inbound(message)
+        forwarder = DatabaseForwarder(
+            self.store,
+            self.authority,
+            "zone",
+            "B",
+            get_controller=lambda: ControllerInfo("B", 7, "zone:7:opaque"),
+        )
+
+        self.assertEqual(forwarder.tick(), 0)
+        self.assertEqual(self.authority.acquisitions, [])
+        self.assertEqual(self.store.get_inbound_depth(), 1)
+
+    def test_leaving_zone_controller_releases_database_lease_and_keeps_inbox(self):
+        state = {"controller": True}
+        forwarder = self.forwarder(is_controller=lambda: state["controller"])
+        message = Message("m-stepdown", MessageType.METRIC, "A", "B", {"x": 3})
+        self.store.accept_inbound(message)
+        self.assertEqual(forwarder.tick(), 1)
+
+        message = Message("m-after-stepdown", MessageType.METRIC, "A", "B", {"x": 4})
+        self.store.accept_inbound(message)
+        state["controller"] = False
+        self.assertEqual(forwarder.tick(), 0)
+        self.assertEqual(self.store.get_inbound_depth(), 1)
+        self.assertEqual(self.authority.releases, [("zone", "B", 7, "db-fence")])
 
     def test_failed_commit_keeps_inbox(self):
         message = Message("m3", MessageType.METRIC, "A", "B", {"x": 3})
@@ -101,6 +152,52 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.forwarder().tick(), 1)
         self.assertEqual(self.store.get_inbound_depth(), 0)
 
+    def test_database_lease_is_renewed_and_released_independently(self):
+        forwarder = self.forwarder()
+        self.store.accept_inbound(Message("m-lease", MessageType.METRIC, "A", "B", {"x": 8}))
+
+        self.assertEqual(forwarder.tick(), 1)
+        self.store.accept_inbound(Message("m-lease-2", MessageType.METRIC, "A", "B", {"x": 9}))
+        self.assertEqual(forwarder.tick(), 1)
+        self.assertEqual(self.authority.renewals, [("zone", "B", 7, "db-fence")])
+
+        forwarder.stop()
+        self.assertEqual(self.authority.releases, [("zone", "B", 7, "db-fence")])
+
+    def test_idle_forwarder_releases_database_lease(self):
+        forwarder = self.forwarder()
+        self.store.accept_inbound(Message("m-idle", MessageType.METRIC, "A", "B", {"x": 1}))
+        self.assertEqual(forwarder.tick(), 1)
+
+        self.assertEqual(forwarder.tick(), 0)
+        self.assertEqual(self.authority.releases, [("zone", "B", 7, "db-fence")])
+
+    def test_expired_database_lease_is_reacquired_before_retry(self):
+        forwarder = self.forwarder()
+        self.store.accept_inbound(Message("m-expire", MessageType.METRIC, "A", "B", {"x": 1}))
+        self.assertEqual(forwarder.tick(), 1)
+
+        self.authority.renew_result = False
+        self.authority.next_token = "new-db-fence"
+        self.store.accept_inbound(Message("m-after-expire", MessageType.METRIC, "A", "B", {"x": 2}))
+        self.assertEqual(forwarder.tick(), 1)
+        self.assertEqual(self.authority.grants[-1], ("zone", "B", 7, "new-db-fence"))
+        self.assertEqual(self.store.get_inbound_depth(), 0)
+
+    def test_database_connection_failure_keeps_records_for_same_worker_retry(self):
+        forwarder = self.forwarder()
+        message = Message("m-connection-fail", MessageType.METRIC, "A", "B", {"x": 1})
+        self.store.accept_inbound(message)
+        self.authority.fail_acquire = True
+
+        with self.assertRaisesRegex(ConnectionError, "database unavailable"):
+            forwarder.tick()
+        self.assertEqual(self.store.get_inbound_depth(), 1)
+
+        self.authority.fail_acquire = False
+        self.assertEqual(forwarder.tick(), 1)
+        self.assertEqual(self.store.get_inbound_depth(), 0)
+
     def test_database_rejects_stale_fencing_token_without_ack(self):
         message = Message("m5", MessageType.METRIC, "A", "B", {"x": 5})
         self.store.accept_inbound(message)
@@ -108,6 +205,52 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(self.forwarder().tick(), 0)
         self.assertEqual(self.store.get_inbound_depth(), 1)
+
+    def test_database_outage_keeps_zone_inbox_and_retries_independent_lease(self):
+        message = Message("m-db-outage", MessageType.METRIC, "A", "B", {"x": 7})
+        self.store.accept_inbound(message)
+        self.authority.next_token = None
+
+        forwarder = self.forwarder()
+        self.assertEqual(forwarder.tick(), 0)
+        self.assertEqual(self.store.get_inbound_depth(), 1)
+        self.assertEqual(self.authority.acquisitions, [("zone", "B", 7)])
+
+        self.authority.next_token = "new-db-fence"
+        self.assertEqual(forwarder.tick(), 1)
+        self.assertEqual(self.store.get_inbound_depth(), 0)
+        self.assertEqual(self.authority.grants[-1], ("zone", "B", 7, "new-db-fence"))
+
+    def test_stop_timeout_keeps_worker_reference_and_blocks_restart(self):
+        forwarder = DatabaseForwarder(
+            self.store,
+            self.authority,
+            "zone",
+            "B",
+            get_controller=lambda: None,
+            settings=ForwarderSettings(poll_interval=0.01, stop_timeout=0.01),
+        )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked_tick():
+            entered.set()
+            release.wait()
+            return 0
+
+        forwarder.tick = blocked_tick
+        forwarder.start()
+        self.assertTrue(entered.wait(1))
+
+        with self.assertRaises(TimeoutError):
+            forwarder.stop()
+        with self.assertRaisesRegex(RuntimeError, "still stopping"):
+            forwarder.start()
+
+        release.set()
+        forwarder.stop()
+        forwarder.start()
+        forwarder.stop()
 
     def test_does_not_write_when_controller_identity_does_not_match_node(self):
         message = Message("m6", MessageType.METRIC, "A", "B", {"x": 6})
@@ -122,6 +265,7 @@ class Tests(unittest.TestCase):
 
         self.assertEqual(forwarder.tick(), 0)
         self.assertEqual(self.authority.grants, [])
+        self.assertEqual(self.authority.acquisitions, [])
         self.assertEqual(self.store.get_inbound_depth(), 1)
 
     def test_postgres_connection_requires_mutual_tls_files_and_verify_full(self):

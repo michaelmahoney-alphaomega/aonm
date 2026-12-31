@@ -35,6 +35,14 @@ class TestLocalStore(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.save_election_state(ElectionContext(0,None))
         self.store.save_election_state(ElectionContext(2,'b'))
+    def test_zone_lease_grant_is_durable_and_conflict_is_denied(self):
+        self.store.save_election_state(ElectionContext(1,'leader',ElectionState.IDLE))
+        self.assertTrue(self.store.grant_zone_lease(1,'leader',100,105))
+        self.store.close(); self.store.open()
+        self.assertEqual(self.store.load_zone_lease(),(1,'leader',105.0))
+        self.assertFalse(self.store.grant_zone_lease(2,'other',101,106))
+        self.store.save_election_state(ElectionContext(2,'other',ElectionState.IDLE))
+        self.assertTrue(self.store.grant_zone_lease(2,'other',106,111))
     def test_membership_version(self):
         m=MemberInfo('n1','127.0.0.1',8500,True,True)
         self.store.save_membership(ZoneMembership('z',1,(m,)))

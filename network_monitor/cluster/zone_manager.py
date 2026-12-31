@@ -1,17 +1,11 @@
-"""Deterministic zone election state machine.
-
-This module is a protocol-level implementation, NOT a production consensus system.
-The caller must serialize callbacks or rely on the internal lock, call tick() regularly,
-and provide an external, durable fencing/leadership authority before enabling any
-controller-only side effects. The default authority deliberately denies promotion.
-"""
+"""Quorum-elected zone controller with voter-granted, durable leadership leases."""
 from __future__ import annotations
 import random
 import threading
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Callable, Protocol
+from typing import Callable
 
 from network_monitor.core.lifecycle import ManagedService
 from network_monitor.models import (NodeIdentity, ZoneMembership, ZoneRole,
@@ -19,17 +13,6 @@ from network_monitor.models import (NodeIdentity, ZoneMembership, ZoneRole,
                                     Message, MessageType)
 from network_monitor.storage.local_store import LocalStore
 from network_monitor.network.transport import TransportManager
-
-class LeadershipAuthority(Protocol):
-    def acquire(self, zone_id: str, node_id: str, term: int) -> str | None: ...
-    def renew(self, zone_id: str, node_id: str, term: int, token: str) -> bool: ...
-    def release(self, zone_id: str, node_id: str, term: int, token: str) -> None: ...
-
-class DenyPromotion:
-    """Safe default: elections can collect votes, but cannot activate a controller."""
-    def acquire(self, zone_id: str, node_id: str, term: int) -> None: return None
-    def renew(self, zone_id: str, node_id: str, term: int, token: str) -> bool: return False
-    def release(self, zone_id: str, node_id: str, term: int, token: str) -> None: pass
 
 @dataclass(frozen=True)
 class ElectionSettings:
@@ -40,6 +23,8 @@ class ElectionSettings:
     retry_backoff_min: float = 2.0
     retry_backoff_max: float = 8.0
     degraded_after_attempts: int = 5
+    leader_lease_duration: float = 2.0
+    clock_skew_margin: float = 0.25
 
     def __post_init__(self) -> None:
         if not (0 < self.heartbeat_interval < self.election_timeout_min <= self.election_timeout_max):
@@ -47,6 +32,10 @@ class ElectionSettings:
         if not (0 < self.attempt_timeout and 0 <= self.retry_backoff_min <= self.retry_backoff_max):
             raise ValueError('Invalid election attempt/backoff timing')
         if self.degraded_after_attempts < 1: raise ValueError('Invalid degraded threshold')
+        if not (self.heartbeat_interval < self.leader_lease_duration
+                and 0 < self.clock_skew_margin
+                and self.heartbeat_interval < self.leader_lease_duration - self.clock_skew_margin):
+            raise ValueError('Invalid zone lease timing')
 
 class ZoneManager(ManagedService):
     """One zone's election, heartbeat, discovery and hung-election recovery.
@@ -58,11 +47,10 @@ class ZoneManager(ManagedService):
     def __init__(self, identity: NodeIdentity, membership: ZoneMembership,
                  transport: TransportManager, store: LocalStore,
                  *, settings: ElectionSettings | None = None,
-                 authority: LeadershipAuthority | None = None,
                  clock: Callable[[], float] = time.monotonic,
+                 wall_clock: Callable[[], float] = time.time,
                  random_uniform: Callable[[float, float], float] = random.uniform,
-                 on_role_changed: Callable[[ZoneRole, ZoneRole], None] | None = None,
-                 verify_controller: Callable[[str, int, str], bool] | None = None):
+                 on_role_changed: Callable[[ZoneRole, ZoneRole], None] | None = None):
         if identity.zone_id != membership.zone_id: raise ValueError('Zone mismatch')
         members = {m.node_id:m for m in membership.members}
         if len(members) != len(membership.members) or identity.node_id not in members:
@@ -70,10 +58,8 @@ class ZoneManager(ManagedService):
         self.identity, self.membership = identity, membership
         self.transport, self.store = transport, store
         self.settings = settings or ElectionSettings()
-        self.authority = authority or DenyPromotion()
-        self.clock, self.random_uniform = clock, random_uniform
+        self.clock, self.wall_clock, self.random_uniform = clock, wall_clock, random_uniform
         self.on_role_changed = on_role_changed
-        self.verify_controller = verify_controller or (lambda node, term, token: False)
         self.role = ZoneRole.MEMBER
         self.election = ElectionContext()
         self.controller: ControllerInfo | None = None
@@ -84,8 +70,10 @@ class ZoneManager(ManagedService):
         self._attempt_deadline = 0.0
         self._backoff_deadline = 0.0
         self._last_heartbeat = 0.0
-        self._last_controller_seen = 0.0
-        self._pending_promotion = False
+        self._lease_deadline = 0.0
+        self._lease_request_id: str | None = None
+        self._lease_request_started = 0.0
+        self._lease_acks: set[str] = set()
         self._voters = {m.node_id for m in membership.members if m.can_vote}
         self._quorum = len(self._voters)//2 + 1
 
@@ -120,6 +108,7 @@ class ZoneManager(ManagedService):
             self.transport.register_handler(MessageType.REQUEST_VOTE,self.handle_vote_request)
             self.transport.register_handler(MessageType.VOTE_RESPONSE,self.handle_vote_response)
             self.transport.register_handler(MessageType.HEARTBEAT,self.handle_heartbeat)
+            self.transport.register_handler(MessageType.HEARTBEAT_RESPONSE,self.handle_heartbeat_response)
             self.transport.register_handler(MessageType.CONTROLLER_ANNOUNCEMENT,self.handle_controller_announcement)
             self.transport.register_handler(MessageType.DISCOVER_CONTROLLER,self.handle_discovery_request)
             self.discover_controller()
@@ -134,8 +123,26 @@ class ZoneManager(ManagedService):
             self._persist()
 
     def is_healthy(self) -> bool: return self._running
-    def get_controller(self) -> ControllerInfo | None: return self.controller
-    def get_role(self) -> ZoneRole: return self.role
+
+    def _expire_controller_lease(self) -> None:
+        if self.role == ZoneRole.CONTROLLER and self.clock() >= self._lease_deadline:
+            self.step_down(self.election.term)
+
+    def get_controller(self) -> ControllerInfo | None:
+        with self._lock:
+            self._expire_controller_lease()
+            if (
+                self.role != ZoneRole.CONTROLLER
+                and self.controller is not None
+                and self.clock() - self._last_controller_seen >= self.settings.leader_lease_duration
+            ):
+                self.controller = None
+            return self.controller
+
+    def get_role(self) -> ZoneRole:
+        with self._lock:
+            self._expire_controller_lease()
+            return self.role
 
     def discover_controller(self) -> None:
         with self._lock:
@@ -147,22 +154,17 @@ class ZoneManager(ManagedService):
             if self.role == ZoneRole.CONTROLLER and self.controller:
                 self._send(message.source_node,MessageType.CONTROLLER_ANNOUNCEMENT,
                            {'zone_id':self.identity.zone_id,'controller_id':self.identity.node_id,
-                            'term':self.election.term,'fencing_token':self.controller.fencing_token})
+                            'term':self.election.term,'zone_token':self.controller.zone_token})
 
     def _valid_sender(self, message: Message) -> bool:
         return self._running and message.source_node in self._members and message.payload.get('zone_id') == self.identity.zone_id
 
     def _relinquish(self) -> None:
-        controller = self.controller
-        was_controller = self.role == ZoneRole.CONTROLLER
         self.controller = None
-        self._pending_promotion=False
-        if was_controller:
-            # Stop local controller-only work before attempting the remote release.
-            self._set_role(ZoneRole.MEMBER)
-            if controller:
-                self.authority.release(self.identity.zone_id, self.identity.node_id,
-                                       controller.term, controller.fencing_token)
+        self._lease_deadline = 0.0
+        self._lease_request_id = None
+        self._lease_acks.clear()
+        self._set_role(ZoneRole.MEMBER)
 
     def _advance_term(self, term: int) -> None:
         if term <= self.election.term: return
@@ -202,11 +204,25 @@ class ZoneManager(ManagedService):
             if not self._valid_sender(message) or not self._self().can_vote: return
             candidate=self._members[message.source_node]
             term=message.payload.get('term')
-            if not isinstance(term,int) or isinstance(term,bool): return
+            if (
+                type(term) is not int
+                or term < 1
+                or not candidate.can_control
+                or message.payload.get('candidate_id') != candidate.node_id
+                or message.payload.get('membership_version') != self.membership.version
+            ):
+                return
+            now = self.wall_clock()
+            lease = self.store.load_zone_lease()
+            if lease is not None and lease[2] > now and (
+                lease[0] != term or lease[1] != candidate.node_id
+            ):
+                self._send(candidate.node_id,MessageType.VOTE_RESPONSE,
+                           {'zone_id':self.identity.zone_id,'term':self.election.term,
+                            'candidate_id':candidate.node_id,'granted':False})
+                return
             if term>self.election.term: self._advance_term(term)
-            grant=(candidate.can_control and message.payload.get('candidate_id')==candidate.node_id
-                   and message.payload.get('membership_version')==self.membership.version
-                   and term==self.election.term and self.election.voted_for in (None,candidate.node_id)
+            grant=(term==self.election.term and self.election.voted_for in (None,candidate.node_id)
                    and self.role!=ZoneRole.CONTROLLER)
             if grant:
                 self.election.voted_for=candidate.node_id
@@ -231,26 +247,130 @@ class ZoneManager(ManagedService):
 
     def _check_majority(self) -> None:
         if self.election.state!=ElectionState.ELECTING or len(self.election.votes_received)<self._quorum: return
-        # A majority is necessary but not sufficient: fencing authority must approve.
-        try:
-            token=self.authority.acquire(self.identity.zone_id,self.identity.node_id,self.election.term)
-        except Exception:
-            self.handle_election_timeout()
-            raise
-        if token:
-            self.controller=ControllerInfo(self.identity.node_id,self.election.term,token)
-            self.election.state=ElectionState.IDLE
-            self.election.failed_attempts=0
+        self._begin_lease_round()
+
+    def _begin_lease_round(self) -> None:
+        if self.election.voted_for != self.identity.node_id:
+            return
+        now = self.clock()
+        self._last_heartbeat = now
+        request_id = str(uuid.uuid4())
+        self._lease_request_id = request_id
+        self._lease_request_started = now
+        self._lease_acks = set()
+        if self._grant_own_lease():
+            self._lease_acks.add(self.identity.node_id)
+        self._broadcast(
+            MessageType.HEARTBEAT,
+            {
+                'zone_id': self.identity.zone_id,
+                'term': self.election.term,
+                'controller_id': self.identity.node_id,
+                'lease_request_id': request_id,
+                'membership_version': self.membership.version,
+            },
+            True,
+        )
+        self._complete_lease_round()
+
+    def _grant_own_lease(self) -> bool:
+        now = self.wall_clock()
+        return self.store.grant_zone_lease(
+            self.election.term,
+            self.identity.node_id,
+            now,
+            now + self.settings.leader_lease_duration + self.settings.clock_skew_margin,
+        )
+
+    def handle_heartbeat(self, message: Message) -> None:
+        with self._lock:
+            if not self._valid_sender(message) or not self._self().can_vote:
+                return
+            leader = self._members[message.source_node]
+            term = message.payload.get('term')
+            request_id = message.payload.get('lease_request_id')
+            known_controller = (
+                self.controller is not None
+                and self.controller.node_id == leader.node_id
+                and self.controller.term == term
+            )
+            if known_controller:
+                self._last_controller_seen = self.clock()
+                self._reset_timeout(self.clock())
+            grant = (
+                leader.can_control
+                and message.payload.get('controller_id') == leader.node_id
+                and message.payload.get('membership_version') == self.membership.version
+                and type(term) is int
+                and term == self.election.term
+                and self.election.voted_for == leader.node_id
+                and isinstance(request_id, str)
+                and bool(request_id)
+            )
+            if grant:
+                now = self.wall_clock()
+                grant = self.store.grant_zone_lease(
+                    term,
+                    leader.node_id,
+                    now,
+                    now + self.settings.leader_lease_duration + self.settings.clock_skew_margin,
+                )
+                if grant:
+                    self._reset_timeout(self.clock())
+            self._send(
+                leader.node_id,
+                MessageType.HEARTBEAT_RESPONSE,
+                {
+                    'zone_id': self.identity.zone_id,
+                    'term': self.election.term,
+                    'controller_id': leader.node_id,
+                    'lease_request_id': request_id if isinstance(request_id, str) else '',
+                    'granted': bool(grant),
+                },
+            )
+
+    def handle_heartbeat_response(self, message: Message) -> None:
+        with self._lock:
+            if not self._valid_sender(message) or message.source_node not in self._voters:
+                return
+            if message.payload.get('term') != self.election.term:
+                return
+            if message.payload.get('controller_id') != self.identity.node_id:
+                return
+            if message.payload.get('lease_request_id') != self._lease_request_id:
+                return
+            if message.payload.get('granted') is not True:
+                return
+            self._lease_acks.add(message.source_node)
+            self._complete_lease_round()
+
+    def _complete_lease_round(self) -> None:
+        if len(self._lease_acks) < self._quorum:
+            return
+        deadline = (
+            self._lease_request_started
+            + self.settings.leader_lease_duration
+            - self.settings.clock_skew_margin
+        )
+        if deadline <= self.clock():
+            return
+        self._lease_deadline = deadline
+        if self.role == ZoneRole.CANDIDATE:
+            token = f"zone:{self.election.term}:{uuid.uuid4()}"
+            self.controller = ControllerInfo(self.identity.node_id, self.election.term, token)
+            self.election.state = ElectionState.IDLE
+            self.election.failed_attempts = 0
             self._persist()
             self._set_role(ZoneRole.CONTROLLER)
-            self._last_heartbeat=0.0
-            self._broadcast(MessageType.CONTROLLER_ANNOUNCEMENT,
-                            {'zone_id':self.identity.zone_id,'term':self.election.term,
-                             'controller_id':self.identity.node_id,'fencing_token':token})
-        else:
-            # Cannot claim controller authority, even with quorum.
-            self._pending_promotion=True
-            self.handle_election_timeout()
+            self._broadcast(
+                MessageType.CONTROLLER_ANNOUNCEMENT,
+                {
+                    'zone_id': self.identity.zone_id,
+                    'term': self.election.term,
+                    'controller_id': self.identity.node_id,
+                    'zone_token': token,
+                },
+            )
 
     def handle_election_timeout(self) -> None:
         with self._lock:
@@ -258,7 +378,6 @@ class ZoneManager(ManagedService):
             self.election.state=ElectionState.HUNG
             self.election.failed_attempts+=1
             self._set_role(ZoneRole.MEMBER)
-            self._pending_promotion=False
             self._persist() # never clear vote or term on timeout
             self._backoff_deadline=self.clock()+self._delay(self.settings.retry_backoff_min,
                                                            self.settings.retry_backoff_max)
@@ -267,8 +386,6 @@ class ZoneManager(ManagedService):
                                  else ElectionState.BACKOFF)
             self._persist()
 
-    def handle_heartbeat(self, message: Message) -> None:
-        self._handle_controller_signal(message)
     def handle_controller_announcement(self, message: Message) -> None:
         self._handle_controller_signal(message)
 
@@ -279,22 +396,19 @@ class ZoneManager(ManagedService):
             if not isinstance(term,int) or isinstance(term,bool) or term<self.election.term: return
             if message.payload.get('controller_id')!=message.source_node: return
             if not self._members[message.source_node].can_control: return
-            token=message.payload.get('fencing_token')
+            token=message.payload.get('zone_token')
             if not isinstance(token,str) or not token: return
-            if not self.verify_controller(message.source_node,term,token): return
             if term>self.election.term: self._advance_term(term)
             if self.role==ZoneRole.CONTROLLER and message.source_node!=self.identity.node_id:
                 # Same-term conflicting leader cannot be accepted as authoritative.
                 return
             if self.election.voted_for not in (None,message.source_node) and term==self.election.term:
                 return
-            # Announcement is advisory. It must be validated against an external
-            # authority by the transport/leadership integration before routing data.
             self.controller=ControllerInfo(message.source_node,term,token)
             self._set_role(ZoneRole.MEMBER if message.source_node!=self.identity.node_id else self.role)
             self.election.state=ElectionState.IDLE
-            self._last_controller_seen=self.clock()
             self._reset_timeout(self.clock())
+            self._last_controller_seen=self.clock()
 
     def step_down(self,new_term:int) -> None:
         with self._lock:
@@ -310,30 +424,25 @@ class ZoneManager(ManagedService):
                 self._reset_timeout(self.clock())
 
     def become_controller(self) -> None:
-        """Explicit promotion is intentionally forbidden; use majority plus authority."""
-        raise RuntimeError('Controller promotion requires majority and fencing authority')
+        """Explicit promotion is forbidden; voters must grant a quorum lease."""
+        raise RuntimeError('Controller promotion requires a voter quorum lease')
 
     def tick(self) -> None:
         """Call frequently (e.g. every 100 ms) from the ZoneManager worker."""
         with self._lock:
             if not self._running: return
             now=self.clock()
-            if self.role==ZoneRole.CONTROLLER and self.controller:
-                try:
-                    renewed = self.authority.renew(self.identity.zone_id, self.identity.node_id,
-                                                   self.controller.term, self.controller.fencing_token)
-                except Exception:
-                    self.step_down(self.election.term)
-                    raise
-                if not renewed:
-                    self.step_down(self.election.term)
+            if self.role==ZoneRole.CONTROLLER:
+                self._expire_controller_lease()
+                if self.role != ZoneRole.CONTROLLER:
                     return
                 if now-self._last_heartbeat>=self.settings.heartbeat_interval:
-                    self._broadcast(MessageType.HEARTBEAT,
-                                    {'zone_id':self.identity.zone_id,'term':self.election.term,
-                                     'controller_id':self.identity.node_id,
-                                     'fencing_token':self.controller.fencing_token})
+                    self._begin_lease_round()
                     self._last_heartbeat=now
+                return
+            if self.role==ZoneRole.CANDIDATE and self._lease_request_id is None:
+                if now>=self._attempt_deadline:
+                    self.handle_election_timeout()
                 return
             if self.election.state==ElectionState.ELECTING:
                 if now>=self._attempt_deadline: self.handle_election_timeout()

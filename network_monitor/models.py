@@ -29,6 +29,7 @@ class MessageType(Enum):
     CONTROLLER_ANNOUNCEMENT = auto()
     REQUEST_VOTE = auto()
     VOTE_RESPONSE = auto()
+    HEARTBEAT_RESPONSE = auto()
     METRIC = auto()
     ACK = auto()
 
@@ -62,7 +63,7 @@ class ZoneMembership:
 class ControllerInfo:
     node_id: str
     term: int
-    fencing_token: str
+    zone_token: str
 
 @dataclass(frozen=True)
 class Message:
